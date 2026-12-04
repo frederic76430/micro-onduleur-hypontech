@@ -1,6 +1,9 @@
 {
   "domain": "micro_onduleur_hypontech",
   "name": "Micro Onduleur Hypontech",
+  "categories": [
+    "energy.solar_batteries"
+  ],
   "codeowners": [
     "@frederic76430"
   ],
