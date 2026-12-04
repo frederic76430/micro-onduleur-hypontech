@@ -23,6 +23,13 @@
           "username": "Email",
           "password": "Password"
         }
+      },
+      "layout": {
+        "title": "Choose the layout",
+        "description": "This plant has several panel layouts, choose the one to follow",
+        "data": {
+          "layout_id": "Layout"
+        }
       }
     },
     "error": {

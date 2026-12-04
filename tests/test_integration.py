@@ -40,6 +40,8 @@ def _enable(enable_custom_integrations):
 @pytest.fixture(autouse=True)
 async def _paris(hass):
     await hass.config.async_set_time_zone("Europe/Paris")
+    # Rouen : le lever / coucher du soleil décide du jour et de la nuit
+    hass.config.latitude, hass.config.longitude = 49.44, 1.10
 
 
 def _cloud(aioclient_mock, monitor=None, mois=3.5, annee=420.0, monitor_status=200):
@@ -131,15 +133,15 @@ async def test_nouveau_jour_et_nouveau_mois(hass, freezer, aioclient_mock):
     _cloud(aioclient_mock)
     await _setup(hass)
 
-    # Nuit : pas d'appel, puissances à 0, compteurs conservés
+    # Nuit (relecture toutes les 30 min) : pas d'appel, puissances à 0, compteurs conservés
     _cloud(aioclient_mock)
-    await _tick(hass, freezer, timedelta(minutes=3))
+    await _tick(hass, freezer, timedelta(minutes=31))
     assert float(_etat(hass, "pv1power").state) == 0
     assert float(_etat(hass, "e_today").state) == 1.25
     assert not any("/monitor" in str(r[1]) for r in aioclient_mock.mock_calls)
 
-    # Le matin du 1er décembre
-    freezer.move_to("2026-12-01T06:01:00+01:00")
+    # Le matin du 1er décembre (lever du soleil à Rouen vers 8 h 35)
+    freezer.move_to("2026-12-01T09:01:00+01:00")
     _cloud(aioclient_mock, monitor={**MONITOR, "e_today": 0.01}, mois=0.01)
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
@@ -236,3 +238,96 @@ async def test_panneaux_a_zero_quand_plus_de_production(hass, freezer, aioclient
     assert float(_etat(hass, "pv1a").state) == 0
     assert float(_etat(hass, "pv1v").state) == 32.5
     assert float(_etat(hass, "e_today").state) == 1.25
+
+
+async def test_matin_valeur_de_la_veille_ignoree(hass, freezer, aioclient_mock):
+    """Le matin, le cloud renvoie encore la production d'hier : le compteur reste à 0."""
+    freezer.move_to("2026-11-05T16:00:00+01:00")
+    _cloud(aioclient_mock)
+    await _setup(hass)
+    assert float(_etat(hass, "e_today").state) == 1.25
+
+    # Nuit : remise à 0 après minuit, sans appel au cloud
+    await _tick(hass, freezer, timedelta(hours=8, minutes=30))
+    assert float(_etat(hass, "e_today").state) == 0
+
+    # Matin : onduleur pas encore réveillé, le cloud donne encore 1,25 (hier)
+    freezer.move_to("2026-11-06T08:30:00+01:00")
+    _cloud(aioclient_mock, monitor={**MONITOR, "power_pv": 0, "power_load": 0})
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert float(_etat(hass, "e_today").state) == 0
+
+    # Le cloud repart de 0 : la valeur est acceptée et suivie normalement
+    _cloud(aioclient_mock, monitor={**MONITOR, "e_today": 0.02})
+    await _tick(hass, freezer, timedelta(seconds=61))
+    assert float(_etat(hass, "e_today").state) == 0.02
+    _cloud(aioclient_mock, monitor={**MONITOR, "e_today": 0.3})
+    await _tick(hass, freezer, timedelta(seconds=61))
+    assert float(_etat(hass, "e_today").state) == 0.3
+
+
+async def test_redemarrage_le_matin(hass, freezer, aioclient_mock, hass_storage):
+    """Après un redémarrage le matin, la valeur d'hier (enregistrée sur disque) est ignorée."""
+    freezer.move_to("2026-11-06T09:00:00+01:00")
+    entry = MockConfigEntry(domain=DOMAIN, data=DATA, unique_id=PLANT, minor_version=2, title="Micro Onduleur Hypontech - Frédéric")
+    hass_storage[f"{DOMAIN}.{entry.entry_id}"] = {
+        "version": 1, "key": f"{DOMAIN}.{entry.entry_id}", "data": {"jour": "2026-11-05", "e_today": 1.25, "veille": {}},
+    }
+    _cloud(aioclient_mock)
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert float(_etat(hass, "e_today").state) == 0
+    _cloud(aioclient_mock, monitor={**MONITOR, "e_today": 0.05})
+    await _tick(hass, freezer, timedelta(seconds=61))
+    assert float(_etat(hass, "e_today").state) == 0.05
+
+
+async def test_donnee_absente_reste_inconnue(hass, freezer, aioclient_mock):
+    """Une valeur absente du cloud n'est jamais remplacée par 0."""
+    freezer.move_to("2026-11-05T12:00:00+01:00")
+    _cloud(aioclient_mock)
+    aioclient_mock.clear_requests()
+    _cloud(aioclient_mock, monitor={k: v for k, v in MONITOR.items() if k != "total_co2"})
+    await _setup(hass)
+    assert _etat(hass, "total_co2").state == "unknown"
+    assert float(_etat(hass, "e_today").state) == 1.25
+
+
+async def test_pas_d_appel_avant_le_lever_du_soleil(hass, freezer, aioclient_mock):
+    """En hiver, 7 h à Rouen est encore la nuit : pas d'appel au cloud."""
+    freezer.move_to("2026-12-01T12:00:00+01:00")
+    _cloud(aioclient_mock)
+    await _setup(hass)
+    freezer.move_to("2026-12-02T07:00:00+01:00")
+    _cloud(aioclient_mock)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert not any("/monitor" in str(r[1]) for r in aioclient_mock.mock_calls)
+
+
+async def test_choix_agencement(hass, aioclient_mock):
+    _cloud(aioclient_mock)
+    aioclient_mock.clear_requests()
+    aioclient_mock.post(f"{BASE}/login", json={"data": {"token": "T"}})
+    aioclient_mock.get(f"{BASE}/plant/list2", json={"data": [{"plant_id": PLANT, "plant_name": "Frédéric"}]})
+    aioclient_mock.get(f"{BASE}/plant/{PLANT}/layout", json={"data": [{"id": "L1", "name": "Toit"}, {"id": "L2", "name": "Garage"}]})
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"username": "a@b.fr", "password": "pw"})
+    assert result["step_id"] == "layout"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"layout_id": "L2"})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"]["layout_id"] == "L2"
+
+
+async def test_diagnostics_sans_identifiants(hass, freezer, aioclient_mock):
+    from custom_components.micro_onduleur_hypontech.diagnostics import async_get_config_entry_diagnostics
+
+    freezer.move_to("2026-11-05T12:00:00+01:00")
+    _cloud(aioclient_mock)
+    entry = await _setup(hass)
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+    assert diag["entry"]["data"]["password"] == "**REDACTED**"
+    assert diag["entry"]["data"]["username"] == "**REDACTED**"
+    assert diag["data"]["e_today"] == 1.25

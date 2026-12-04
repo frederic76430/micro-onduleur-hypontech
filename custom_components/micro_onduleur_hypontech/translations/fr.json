@@ -23,6 +23,13 @@
           "username": "Adresse email",
           "password": "Mot de passe"
         }
+      },
+      "layout": {
+        "title": "Choisir l'agencement",
+        "description": "Cette installation a plusieurs agencements de panneaux, choisissez celui à suivre",
+        "data": {
+          "layout_id": "Agencement"
+        }
       }
     },
     "error": {

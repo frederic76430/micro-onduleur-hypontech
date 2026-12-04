@@ -6,8 +6,11 @@ from datetime import date, datetime
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import SUN_EVENT_SUNRISE, SUN_EVENT_SUNSET
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -21,6 +24,9 @@ from .const import (
     MAX_STALE,
     SOLAR_HOUR_END,
     SOLAR_HOUR_START,
+    STORAGE_VERSION,
+    SUN_MARGIN_AFTER,
+    SUN_MARGIN_BEFORE,
 )
 
 # Données globales (endpoint /monitor)
@@ -62,6 +68,9 @@ COUNTERS: dict[str, str | None] = {
     "total_tree": None,
 }
 
+# Compteurs remis à 0 au changement de période (minuit, 1er du mois, 1er janvier)
+PERIOD_COUNTERS = {cle: periode for cle, periode in COUNTERS.items() if periode}
+
 type HypontechConfigEntry = ConfigEntry[MicroOnduleurHypontechCoordinator]
 
 
@@ -90,6 +99,9 @@ class MicroOnduleurHypontechCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         MAX_STALE, les capteurs passent « indisponible » (jamais de 0 inventé) ;
       - un compteur d'énergie ne baisse jamais, sauf au changement de jour / mois / année ;
       - la nuit, pas d'appel au cloud : puissances à 0, compteurs conservés ;
+      - au changement de jour (mois, année), le compteur repart de 0 ; tant que le cloud
+        renvoie encore la valeur de la veille (onduleur pas encore réveillé), elle est ignorée ;
+      - une donnée absente du cloud reste « inconnue » (None), jamais 0 ;
       - identifiants refusés → Home Assistant propose de les ressaisir.
     """
 
@@ -112,15 +124,66 @@ class MicroOnduleurHypontechCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_success: datetime | None = None
         self._last_slow: datetime | None = None
         self._jour_donnees: date | None = None
+        # Valeurs de fin de la période précédente, ignorées tant que le cloud les renvoie encore
+        self.veille: dict[str, float] = {}
+        self._forcer_lent = False
+        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
+        self._charge = False
 
-    @staticmethod
-    def _heures_solaires(maintenant: datetime) -> bool:
-        return SOLAR_HOUR_START <= maintenant.hour < SOLAR_HOUR_END
+    @property
+    def derniere_reponse(self) -> str | None:
+        """Heure de la dernière réponse du cloud (diagnostics)."""
+        return self._last_success.isoformat() if self._last_success else None
+
+    def _heures_solaires(self, maintenant: datetime) -> bool:
+        """Vrai du lever du soleil − 30 min au coucher + 45 min (heures fixes en secours)."""
+        lever = get_astral_event_date(self.hass, SUN_EVENT_SUNRISE, maintenant.date())
+        coucher = get_astral_event_date(self.hass, SUN_EVENT_SUNSET, maintenant.date())
+        if lever is None or coucher is None:
+            return SOLAR_HOUR_START <= maintenant.hour < SOLAR_HOUR_END
+        return lever - SUN_MARGIN_BEFORE <= maintenant <= coucher + SUN_MARGIN_AFTER
+
+    async def _async_charger(self, jour: date) -> None:
+        """Après un redémarrage : retrouve le compteur du jour enregistré la veille."""
+        brut = await self._store.async_load() or {}
+        try:
+            enregistre = date.fromisoformat(str(brut.get("jour")))
+        except ValueError:
+            return
+        if enregistre < jour and _nombre(brut.get("e_today")):
+            self.veille["e_today"] = float(brut["e_today"])
+        elif enregistre == jour:
+            self.veille.update({k: float(v) for k, v in (brut.get("veille") or {}).items()})
+
+    def _sauver(self, jour: date, data: dict[str, Any]) -> None:
+        self._store.async_delay_save(
+            lambda: {"jour": jour.isoformat(), "e_today": data.get("e_today"), "veille": dict(self.veille)}, 30
+        )
+
+    def _changement_de_periode(self, precedent: dict[str, Any], jour: date) -> None:
+        """Nouveau jour / mois / année : le compteur concerné repart de 0."""
+        avant = self._jour_donnees
+        if avant is None or avant == jour:
+            return
+        for cle, periode in PERIOD_COUNTERS.items():
+            if _periode_changee(periode, avant, jour):
+                fin = _nombre(precedent.get(cle))
+                if fin:
+                    self.veille[cle] = fin
+                if cle in precedent:
+                    precedent[cle] = 0.0
+        if (jour.year, jour.month) != (avant.year, avant.month):
+            self._forcer_lent = True
+        self._jour_donnees = jour
 
     async def _async_update_data(self) -> dict[str, Any]:
         maintenant = dt_util.now()
         jour = maintenant.date()
         precedent: dict[str, Any] = dict(self.data or {})
+        if not self._charge:
+            self._charge = True
+            await self._async_charger(jour)
+        self._changement_de_periode(precedent, jour)
 
         # ---- Nuit : pas d'appel au cloud (sauf si on n'a encore aucune donnée)
         if not self._heures_solaires(maintenant):
@@ -147,7 +210,8 @@ class MicroOnduleurHypontechCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if valeur is not None:
                 nouveau[cle] = valeur
             else:
-                nouveau.setdefault(cle, 0.0)
+                # Absente : dernière valeur connue, sinon inconnue (jamais 0 inventé)
+                nouveau.setdefault(cle, None)
 
         # Panneaux : si l'appel échoue, on garde les valeurs précédentes
         try:
@@ -160,7 +224,7 @@ class MicroOnduleurHypontechCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if valeur is not None:
                 nouveau[cle] = valeur
             else:
-                nouveau.setdefault(cle, 0.0)
+                nouveau.setdefault(cle, None)
 
         # Les données par panneau renvoient la dernière mesure *avec production* de la journée :
         # le soir, elles restent figées (ex. 5 W à 21 h). Si l'onduleur ne produit plus,
@@ -169,32 +233,39 @@ class MicroOnduleurHypontechCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             nouveau.update(dict.fromkeys(PANEL_ZERO_KEYS, 0.0))
 
         # Mois / année : une fois par heure, et tout de suite au changement de mois
-        mois_change = self._jour_donnees is not None and (
-            (jour.year, jour.month) != (self._jour_donnees.year, self._jour_donnees.month)
-        )
-        if self._last_slow is None or mois_change or maintenant - self._last_slow >= INTERVAL_SLOW:
+        if self._last_slow is None or self._forcer_lent or maintenant - self._last_slow >= INTERVAL_SLOW:
             try:
                 nouveau["e_month"] = await self.api.get_energy_month(self.plant_id, jour)
                 nouveau["e_year"] = await self.api.get_energy_year(self.plant_id, jour)
                 self._last_slow = maintenant
+                self._forcer_lent = False
             except HypontechConnectionError as err:
                 LOGGER.debug("Production mois / année indisponible, nouvel essai au prochain passage : %s", err)
         for cle in SLOW_KEYS:
-            nouveau.setdefault(cle, 0.0)
+            nouveau.setdefault(cle, None)
 
-        # Les compteurs ne baissent jamais (sauf changement de période)
-        if precedent and self._jour_donnees is not None:
-            for cle, periode in COUNTERS.items():
+        # Nouvelle période : tant que le cloud renvoie encore la valeur de fin de la période
+        # précédente (onduleur pas encore réveillé le matin), le compteur reste à 0
+        for cle, fin in list(self.veille.items()):
+            valeur = _nombre(nouveau.get(cle))
+            if valeur is not None and abs(valeur - fin) < 0.0005:
+                LOGGER.debug("%s : %s = valeur de la période précédente, ignorée", cle, valeur)
+                nouveau[cle] = _nombre(precedent.get(cle)) or 0.0
+            elif valeur is not None:
+                del self.veille[cle]
+
+        # Les compteurs ne baissent jamais (la remise à 0 de période est faite plus haut)
+        if precedent:
+            for cle in COUNTERS:
                 avant, apres = _nombre(precedent.get(cle)), _nombre(nouveau.get(cle))
                 if avant is None or apres is None or apres >= avant:
-                    continue
-                if _periode_changee(periode, self._jour_donnees, jour):
                     continue
                 LOGGER.debug("%s : %s < %s ignoré (valeur du cloud en retard)", cle, apres, avant)
                 nouveau[cle] = avant
 
         self._last_success = maintenant
         self._jour_donnees = jour
+        self._sauver(jour, nouveau)
         return nouveau
 
     def _sans_reponse(

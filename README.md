@@ -17,11 +17,13 @@ Inclut toutes les données globales **plus** le suivi par panneau individuel.
 - 🔲 Suivi **par panneau individuel** (pv1, pv2, pv3, pv4)
 - 🔋 Détection automatique de la **batterie**
 - ⚡ Détection automatique des **onduleurs 4 entrées**
-- 🌙 Gestion intelligente **nuit/jour** — pas d'appel API inutile la nuit
+- 🌙 Gestion intelligente **nuit/jour** selon le **lever et le coucher du soleil** (position de Home Assistant) — pas d'appel API inutile la nuit
+- 🌅 **Production du jour remise à 0 à minuit** : le matin, tant que le cloud renvoie encore la production de la veille, elle est ignorée (même après un redémarrage)
+- 🩺 **Diagnostics** téléchargeables, sans e-mail ni mot de passe
 - 🔄 Mise à jour toutes les **60 secondes** (30 minutes la nuit)
 - 📅 Production mois/année mise à jour **1 fois par heure**
 - 🔑 **Reconnexion automatique** quand le jeton expire, et demande de ressaisie du mot de passe s'il a changé
-- 🛡️ **Jamais de 0 inventé** : si le cloud ne répond pas, les dernières valeurs sont gardées, puis les capteurs passent « indisponible » au bout de 15 minutes
+- 🛡️ **Jamais de 0 inventé** : une donnée absente reste « inconnue » ; si le cloud ne répond pas, les dernières valeurs sont gardées, puis les capteurs passent « indisponible » au bout de 15 minutes
 - 📈 **Compteurs fiables** : une valeur en retard du cloud ne fait jamais baisser un compteur (pas de pics dans le tableau de bord Énergie)
 - 🕐 Heures de **Home Assistant** (jour / nuit, changement de jour et de mois)
 
@@ -79,10 +81,17 @@ Inclut toutes les données globales **plus** le suivi par panneau individuel.
 ## Compatibilité
 - Testé avec : **Hypontech HMS-800W-C**
 - Cloud : **hypon.cloud**
-- Mise à jour : toutes les **60 secondes** (30 min la nuit)
+- Mise à jour : toutes les **60 secondes** le jour (30 min la nuit, selon le lever et le coucher du soleil)
 - Home Assistant : **2025.2.0** minimum
 
 ## Historique des versions
+
+### v1.1.1
+- **Production du jour le matin** : le compteur repart de 0 à minuit ; tant que le cloud renvoie encore la valeur de la veille (onduleur pas encore réveillé), elle est ignorée. Avant, le compteur pouvait rester bloqué sur la production d'hier jusqu'à ce que celle du jour la dépasse. La valeur de la veille est gardée sur disque pour que ça marche aussi après un redémarrage
+- **Jamais de 0 inventé** : une donnée absente de la réponse du cloud reste « inconnue » (avant : 0, par exemple 0 °C pour l'onduleur)
+- **Jour / nuit selon le soleil** : appels au cloud du lever du soleil − 30 min au coucher + 45 min, au lieu de 6 h – 22 h fixes (moins d'appels inutiles en hiver, rien de raté en été)
+- **Diagnostics** : Paramètres → Appareils & services → Micro Onduleur Hypontech → ⋮ → Télécharger les diagnostics (e-mail et mot de passe masqués)
+- **Plusieurs agencements** : si l'installation en a plusieurs, l'ajout demande lequel suivre
 
 ### v1.1.0
 - **Coupure du cloud** : les capteurs ne passent plus à 0 (ce qui créait des pics dans le tableau de bord Énergie) ; dernière valeur gardée, puis « indisponible » après 15 minutes

@@ -36,6 +36,8 @@ class MicroOnduleurHypontechConfigFlow(ConfigFlow, domain=DOMAIN):
         self._username = ""
         self._password = ""
         self._api: MicroOnduleurHypontechAPI | None = None
+        self._plant: dict = {}
+        self._layouts: list[dict] = []
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Étape 1 : identifiants hypon.cloud."""
@@ -97,14 +99,33 @@ class MicroOnduleurHypontechConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="cannot_connect")
         if not layouts:
             return self.async_abort(reason="no_layout")
+        self._plant = plant
+        if len(layouts) > 1:
+            self._layouts = layouts
+            return await self.async_step_layout()
+        return self._creer(str(layouts[0]["id"]))
 
+    async def async_step_layout(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Étape 3 : choix de l'agencement (si l'installation en a plusieurs)."""
+        if user_input is not None:
+            return self._creer(user_input[CONF_LAYOUT_ID])
+        options = {
+            str(l["id"]): str(l.get("name") or l.get("layout_name") or l["id"]).strip() for l in self._layouts
+        }
+        return self.async_show_form(
+            step_id="layout",
+            data_schema=vol.Schema({vol.Required(CONF_LAYOUT_ID): vol.In(options)}),
+        )
+
+    def _creer(self, layout_id: str) -> ConfigFlowResult:
+        plant_id = str(self._plant["plant_id"])
         return self.async_create_entry(
-            title=f"Micro Onduleur Hypontech - {str(plant.get('plant_name') or plant_id).strip()}",
+            title=f"Micro Onduleur Hypontech - {str(self._plant.get('plant_name') or plant_id).strip()}",
             data={
                 CONF_USERNAME: self._username,
                 CONF_PASSWORD: self._password,
                 CONF_PLANT_ID: plant_id,
-                CONF_LAYOUT_ID: str(layouts[0]["id"]),
+                CONF_LAYOUT_ID: layout_id,
             },
         )
 
